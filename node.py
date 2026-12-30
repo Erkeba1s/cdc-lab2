@@ -2,12 +2,11 @@
 import json
 import os
 import time
-from uuid import uuid4
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import SimpleQueue
 from threading import Lock, Thread
-
+from uuid import uuid4
 
 NODE_ID = os.environ["NODE_ID"]
 PEERS = {}
@@ -42,6 +41,16 @@ def deliver(peer, outbox):
             time.sleep(0.2)
 
 
+def send(kind, data, target=None):
+    packet = {"id": uuid4().hex, "from": NODE_ID, "kind": kind, "data": data}
+    payload = json.dumps(packet).encode()
+    if target is not None:
+        outboxes[target].put(payload)
+    else:
+        for queue in outboxes.values():
+            queue.put(payload)
+
+
 # Parts 1-3. The vector counts events. 'seen' counts visible messages only.
 clock = 0
 vc = {NODE_ID: 0}
@@ -65,10 +74,7 @@ def say(text):
         "vc": vc.copy()
     }
     # Save the counts before adding this message to our log.
-    message["seen"] = seen.copy()
-    payload = json.dumps(message).encode()
-    for outbox in outboxes.values():
-        outbox.put(payload)
+    send("chat", {"message": message, "seen": seen.copy()})
     messages.append(message)
     seen[NODE_ID] += 1
     show_ready()
@@ -98,20 +104,9 @@ def show_ready():
         changed = False
         for item in pending.copy():
             if can_show(item["seen"]):
-                show_message(item)
+                show_message(item["message"])
                 pending.remove(item)
                 changed = True
-
-
-def receive(message):
-    message_id = (message["from"], message["lamport"])
-    if message_id in received:
-        return
-
-    # A retry must not put the same message into pending twice.
-    received.add(message_id)
-    pending.append(message)
-    show_ready()
 
 
 # Part 4. Each key has an independent sequence of local writes.
@@ -144,10 +139,7 @@ def put(key, value, context):
     vector[NODE_ID] = writes[key]
     version = {"value": value, "vc": vector}
     merge(key, version)
-    packet = {"kind": "store", "from": NODE_ID, "key": key, "version": version}
-    payload = json.dumps(packet).encode()
-    for outbox in outboxes.values():
-        outbox.put(payload)
+    send("store", {"key": key, "version": version})
 
 
 # Part 6. Markers and transfers share the same FIFO channel to each peer.
@@ -163,12 +155,7 @@ def marker(sid, sender=None):
             in_flight[name] = []
         snapshots[sid] = {"balance": balance, "done": False, "in_flight": in_flight}
         open_channels[sid] = set(PEERS)
-        packet = {"kind": "marker", "from": NODE_ID, "id": sid}
-        payload = json.dumps(packet).encode()
-        for queue in outboxes.values():
-            queue.put(payload)
-    elif snapshots[sid]["done"]:
-        return  # Ignore a repeated marker after completion.
+        send("marker", sid)
     # Stop recording transfers from a peer when its marker arrives.
     if sender is not None:
         open_channels[sid].discard(sender)
@@ -177,36 +164,28 @@ def marker(sid, sender=None):
         del open_channels[sid]
 
 
-transfers_received = set()
-
-
-def transfer(target, amount):
+def receive(packet):
     global balance
-    if target not in PEERS or type(amount) is not int:
-        return False
-    if amount <= 0 or amount > balance:
-        return False
-
-    balance -= amount
-    packet = {"kind": "transfer", "from": NODE_ID,
-              "id": uuid4().hex, "amount": amount}
-    outboxes[target].put(json.dumps(packet).encode())
-    return True
-
-
-def receive_transfer(packet):
-    global balance
-    if packet["id"] in transfers_received:
-        return
-    transfers_received.add(packet["id"])
     sender = packet["from"]
-    amount = packet["amount"]
-    balance += amount
-
-    # Count money arriving after our snapshot but before the sender's marker.
-    for sid, channels in open_channels.items():
-        if sender in channels:
-            snapshots[sid]["in_flight"][sender].append(amount)
+    identity = (sender, packet["id"])
+    if identity in received:
+        return
+    kind, data = packet["kind"], packet["data"]
+    if kind == "chat":
+        pending.append(data)
+        show_ready()
+    elif kind == "store":
+        merge(data["key"], data["version"])
+    elif kind == "transfer":
+        for sid, channels in open_channels.items():
+            if sender in channels:
+                snapshots[sid]["in_flight"][sender].append(data)
+        balance += data
+    elif kind == "marker":
+        marker(data, sender)
+    else:
+        raise ValueError("Unknown packet")
+    received.add(identity)
 
 
 def snapshot_result(sid):
@@ -236,66 +215,54 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
 
-        if self.path == "/balance":
-            with state_lock:
-                current = balance
-            return self.reply(200, {"balance": current})
-
-        if self.path.startswith("/snapshot/"):
-            sid = self.path.split("/")[-1]
-            with state_lock:
+        with state_lock:
+            if self.path == "/log":
+                result = {"messages": messages.copy()}
+            elif self.path.startswith("/kv/"):
+                key = self.path[4:]
+                result = {"versions": store.get(key, []).copy()}
+            elif self.path == "/balance":
+                result = {"balance": balance}
+            elif self.path.startswith("/snapshot/"):
+                sid = self.path.split("/")[-1]
                 result = snapshot_result(sid)
-            if result is None:
-                return self.reply(404, {"error": "Unknown snapshot"})
-            return self.reply(200, result)
+            else:
+                result = None
 
-        if self.path == "/log":
-            with state_lock:
-                result = messages.copy()
-            return self.reply(200, {"messages": result})
-
-        if self.path.startswith("/kv/"):
-            key = self.path[4:]
-            with state_lock:
-                versions = store.get(key, []).copy()
-            return self.reply(200, {"versions": versions})
-
-        self.reply(404, {"error": "not implemented"})
+        if result is None:
+            return self.reply(404, {"error": "Not found"})
+        self.reply(200, result)
 
     def do_POST(self):
-        data = self.body()
-
-        if self.path == "/say":
+        global balance
+        status = 200
+        result = {"ok": True}
+        try:
+            data = self.body()
             with state_lock:
-                say(data["text"])
-            return self.reply(200, {"ok": True})
-
-        if self.path == "/transfer":
-            with state_lock:
-                ok = transfer(data.get("to"), data.get("amount"))
-            if not ok:
-                return self.reply(400, {"error": "Invalid transfer"})
-            return self.reply(200, {"ok": True})
-
-        if self.path == "/snapshot":
-            sid = uuid4().hex
-            with state_lock:
-                marker(sid)
-            return self.reply(200, {"id": sid})
-
-        if self.path == "/receive":
-            with state_lock:
-                if data.get("kind") == "store":
-                    merge(data["key"], data["version"])
-                elif data.get("kind") == "marker":
-                    marker(data["id"], data["from"])
-                elif data.get("kind") == "transfer":
-                    receive_transfer(data)
-                else:
+                if self.path == "/say":
+                    say(data["text"])
+                elif self.path == "/receive":
                     receive(data)
-            return self.reply(200, {"ok": True})
-
-        self.reply(404, {"error": "not implemented"})
+                elif self.path == "/transfer":
+                    target = data["to"]
+                    amount = data["amount"]
+                    if target not in PEERS or type(amount) is not int:
+                        raise ValueError("Invalid transfer")
+                    if amount <= 0 or amount > balance:
+                        raise ValueError("Invalid amount")
+                    balance -= amount
+                    send("transfer", amount, target)
+                elif self.path == "/snapshot":
+                    sid = uuid4().hex
+                    marker(sid)
+                    result = {"id": sid}
+                else:
+                    status = 404
+                    result = {"error": "Not found"}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return self.reply(400, {"error": "Invalid request"})
+        self.reply(status, result)
 
     def do_PUT(self):
         if not self.path.startswith("/kv/"):
