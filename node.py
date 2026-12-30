@@ -113,6 +113,42 @@ def receive(message):
     show_ready()
 
 
+# Part 4. Each key has an independent sequence of local writes.
+store = {}
+writes = {}
+
+
+def older_or_equal(first, second):
+    for name, count in first.items():
+        if count > second.get(name, 0):
+            return False
+    return True
+
+
+def merge(key, version):
+    keep = []
+    for old in store.get(key, []):
+        if older_or_equal(version["vc"], old["vc"]):
+            return  # Already stored or replaced by a later write.
+        if not older_or_equal(old["vc"], version["vc"]):
+            keep.append(old)  # Independent writes must both survive.
+    keep.append(version)
+    store[key] = keep
+
+
+def put(key, value, context):
+    vector = context.copy()
+    last_write = writes.get(key, 0)
+    writes[key] = max(last_write, vector.get(NODE_ID, 0)) + 1
+    vector[NODE_ID] = writes[key]
+    version = {"value": value, "vc": vector}
+    merge(key, version)
+    packet = {"kind": "store", "from": NODE_ID, "key": key, "version": version}
+    payload = json.dumps(packet).encode()
+    for outbox in outboxes.values():
+        outbox.put(payload)
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -135,6 +171,12 @@ class Handler(BaseHTTPRequestHandler):
                 result = messages.copy()
             return self.reply(200, {"messages": result})
 
+        if self.path.startswith("/kv/"):
+            key = self.path[4:]
+            with state_lock:
+                versions = store.get(key, []).copy()
+            return self.reply(200, {"versions": versions})
+
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
@@ -147,13 +189,25 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/receive":
             with state_lock:
-                receive(data)
+                if data.get("kind") == "store":
+                    merge(data["key"], data["version"])
+                else:
+                    receive(data)
             return self.reply(200, {"ok": True})
 
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})
+        if not self.path.startswith("/kv/"):
+            return self.reply(404, {"error": "Not found"})
+        key = self.path[4:]
+        try:
+            data = self.body()
+            with state_lock:
+                put(key, data["value"], data.get("context", {}))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return self.reply(400, {"error": "Invalid request"})
+        self.reply(200, {"ok": True})
 
     def log_message(self, *args):
         pass
