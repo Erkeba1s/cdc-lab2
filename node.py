@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from uuid import uuid4
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import SimpleQueue
@@ -149,6 +150,75 @@ def put(key, value, context):
         outbox.put(payload)
 
 
+# Part 6. Markers and transfers share the same FIFO channel to each peer.
+balance = 1000
+snapshots = {}
+open_channels = {}
+
+
+def marker(sid, sender=None):
+    if sid not in snapshots:
+        in_flight = {}
+        for name in PEERS:
+            in_flight[name] = []
+        snapshots[sid] = {"balance": balance, "done": False, "in_flight": in_flight}
+        open_channels[sid] = set(PEERS)
+        packet = {"kind": "marker", "from": NODE_ID, "id": sid}
+        payload = json.dumps(packet).encode()
+        for queue in outboxes.values():
+            queue.put(payload)
+    elif snapshots[sid]["done"]:
+        return  # Ignore a repeated marker after completion.
+    # Stop recording transfers from a peer when its marker arrives.
+    if sender is not None:
+        open_channels[sid].discard(sender)
+    if not open_channels[sid]:
+        snapshots[sid]["done"] = True
+        del open_channels[sid]
+
+
+transfers_received = set()
+
+
+def transfer(target, amount):
+    global balance
+    if target not in PEERS or type(amount) is not int:
+        return False
+    if amount <= 0 or amount > balance:
+        return False
+
+    balance -= amount
+    packet = {"kind": "transfer", "from": NODE_ID,
+              "id": uuid4().hex, "amount": amount}
+    outboxes[target].put(json.dumps(packet).encode())
+    return True
+
+
+def receive_transfer(packet):
+    global balance
+    if packet["id"] in transfers_received:
+        return
+    transfers_received.add(packet["id"])
+    sender = packet["from"]
+    amount = packet["amount"]
+    balance += amount
+
+    # Count money arriving after our snapshot but before the sender's marker.
+    for sid, channels in open_channels.items():
+        if sender in channels:
+            snapshots[sid]["in_flight"][sender].append(amount)
+
+
+def snapshot_result(sid):
+    if sid not in snapshots:
+        return None
+    snapshot = snapshots[sid]
+    amounts = {}
+    for name, values in snapshot["in_flight"].items():
+        amounts[name] = values.copy()
+    return {"done": snapshot["done"], "balance": snapshot["balance"], "in_flight": amounts}
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -165,6 +235,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
+
+        if self.path == "/balance":
+            with state_lock:
+                current = balance
+            return self.reply(200, {"balance": current})
+
+        if self.path.startswith("/snapshot/"):
+            sid = self.path.split("/")[-1]
+            with state_lock:
+                result = snapshot_result(sid)
+            if result is None:
+                return self.reply(404, {"error": "Unknown snapshot"})
+            return self.reply(200, result)
 
         if self.path == "/log":
             with state_lock:
@@ -187,10 +270,27 @@ class Handler(BaseHTTPRequestHandler):
                 say(data["text"])
             return self.reply(200, {"ok": True})
 
+        if self.path == "/transfer":
+            with state_lock:
+                ok = transfer(data.get("to"), data.get("amount"))
+            if not ok:
+                return self.reply(400, {"error": "Invalid transfer"})
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            sid = uuid4().hex
+            with state_lock:
+                marker(sid)
+            return self.reply(200, {"id": sid})
+
         if self.path == "/receive":
             with state_lock:
                 if data.get("kind") == "store":
                     merge(data["key"], data["version"])
+                elif data.get("kind") == "marker":
+                    marker(data["id"], data["from"])
+                elif data.get("kind") == "transfer":
+                    receive_transfer(data)
                 else:
                     receive(data)
             return self.reply(200, {"ok": True})
